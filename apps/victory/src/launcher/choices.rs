@@ -220,9 +220,16 @@ pub(super) fn logical_cpus() -> usize {
 }
 
 /// CPU-scaled `(thin, wide)` worker thread counts for profile `idx` on `logical` CPUs.
+///
+/// Auto under 16 logical CPUs is Medium's: three quarters of the processors
+/// as list translators (9 of 12 on a 6-core part, at "above normal") plus a
+/// third as helpers left the title's own threads nothing, on a processor the
+/// title alone keeps nearly busy.
 pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
     let n = logical.max(2);
     match idx {
+        0 if n < 16 => threads_for(2, n),                            // Auto, small
+
         1 => ((n * 3 / 8).clamp(2, 8), (n / 5).clamp(1, 4)),        // Low
         2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
         3 => ((n * 3 / 4).clamp(4, 16), (n * 3 / 8).clamp(2, 10)),  // High
@@ -827,7 +834,9 @@ mod tests {
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
         assert_eq!(ip["VICTORY_WIDE_THREADS"], max_wide.to_string());
         // Scaling across smaller and larger CPUs for every preset.
-        assert_eq!(threads_for(0, 8), (6, 2));
+        assert_eq!(threads_for(0, 8), (4, 2));
+        assert_eq!(threads_for(0, 12), (6, 3));
+        assert_eq!(threads_for(0, 12), threads_for(2, 12));
         assert_eq!(threads_for(1, 8), (3, 1));
         assert_eq!(threads_for(4, 8), (8, 4));
         assert_eq!(threads_for(0, 16), (12, 5));

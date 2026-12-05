@@ -2158,10 +2158,15 @@ fn spin(there: impl Fn() -> bool) {
     // next job at once and the others are woken behind them. All six spun
     // up to `most` after every round, some 95 times a frame: a profile while
     // driving had the helpers at a third of the translating threads' CPU,
-    // on the fast cores the submitting thread runs on.
+    // on the fast cores the submitting thread runs on. One on a small
+    // processor (`crate::cores::small_cpu`), where a spinning helper takes a
+    // processor a thread of the title's or ours had work for.
     static SPINNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static SPINNERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let spinners = *SPINNERS.get_or_init(|| std::env::var("VICTORY_WIDE_SPINNERS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2));
+    let spinners = *SPINNERS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_SPINNERS").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or(if crate::cores::small_cpu() { 1 } else { 2 })
+    });
     if SPINNING.fetch_add(1, Ordering::AcqRel) >= spinners {
         SPINNING.fetch_sub(1, Ordering::AcqRel);
         return;

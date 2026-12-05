@@ -34,6 +34,14 @@
 //! same levels. Only enum members are offered (32-bit stores): they are never
 //! written back to `settings.xml`, so nothing of this outlives the run.
 //!
+//! The values stored are read from a table beside the stubs, not written
+//! into their instructions, so the overlay's menu can change a level held
+//! here while the title runs ([`hold`]): before, a level the launcher's PC
+//! quality held was put back by the next read or apply, and a change in the
+//! menu came to nothing. What the menu chose is kept for the next start in
+//! `overlay.txt` (`title_quality`) and goes over this switch's levels then
+//! ([`merge_saved`]).
+//!
 //! Both sites' bytes, and the getter's first bytes, are compared before
 //! anything is written; another build of the title is left alone and said so.
 
@@ -127,6 +135,64 @@ pub fn asked() -> Option<Vec<Store>> {
     }
 }
 
+/// `VICTORY_TITLE_QUALITY` (`env`) with the levels the overlay's menu saved
+/// for the next start (`saved`, the same form) over it, level by level: the
+/// menu's choice is the later one. A malformed part is left out (said why);
+/// `None` if neither asks anything.
+pub fn merge_saved(env: Option<&str>, saved: Option<&str>) -> Option<Vec<Store>> {
+    let mut stores: Vec<Store> = Vec::new();
+    for (what, spec) in [("VICTORY_TITLE_QUALITY", env), ("the menu's saved levels", saved)] {
+        let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        match parse(spec) {
+            Ok(more) => {
+                for s in more {
+                    stores.retain(|have| have.offset != s.offset);
+                    stores.push(s);
+                }
+            }
+            Err(why) => eprintln!("VIctory: {what} {spec}: {why}"),
+        }
+    }
+    (!stores.is_empty()).then_some(stores)
+}
+
+/// `name=value` pairs joined as [`parse`] reads them, `over`'s winning over
+/// `base`'s (the menu's saved levels); names that are not levels are dropped.
+pub fn joined(base: &str, over: &[(&str, u32)]) -> String {
+    let mut levels: Vec<(String, u32)> = base
+        .split([',', ';'])
+        .filter_map(|p| p.split_once('='))
+        .filter_map(|(k, v)| Some((k.trim().to_owned(), v.trim().parse().ok()?)))
+        .filter(|(k, _)| KNOBS.iter().any(|kn| kn.name.eq_ignore_ascii_case(k)))
+        .collect();
+    for &(name, value) in over {
+        match levels.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            Some(slot) => slot.1 = value,
+            None => levels.push((name.to_owned(), value)),
+        }
+    }
+    levels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")
+}
+
+/// The table the stubs read the held levels from: its address and the
+/// offset each entry is for (`None`: nothing is held).
+static HELD: std::sync::Mutex<Option<(usize, Vec<usize>)>> = std::sync::Mutex::new(None);
+
+/// The level `name` held by the patch becomes `value` from the next read or
+/// apply on (the overlay's menu changed it). Whether it is one held.
+pub fn hold(name: &str, value: u32) -> bool {
+    let Some(knob) = KNOBS.iter().find(|k| k.name == name).filter(|k| value <= k.max) else {
+        return false;
+    };
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((table, offsets)) = held.as_ref() else { return false };
+    let Some(i) = offsets.iter().position(|&o| o == knob.offset) else { return false };
+    // SAFETY: an aligned entry of the table the patch made, which stays (our
+    // stubs' memory is never freed); the stubs read it whole.
+    unsafe { (*((table + 4 * i) as *const std::sync::atomic::AtomicU32)).store(value, std::sync::atomic::Ordering::Release) };
+    true
+}
+
 /// Where the pieces are.
 pub struct Layout {
     /// The getter's thunk (`jmp rel32` to the getter) and its bytes.
@@ -169,33 +235,38 @@ fn rel(end: usize, to: usize) -> Option<[u8; 4]> {
     Some(i32::try_from(to as i64 - end as i64).ok()?.to_le_bytes())
 }
 
-/// `mov dword [base + offset], value` for each store; `modrm` 0x80 for
-/// `rax`, 0x81 for `rcx`.
-fn stores_code(modrm: u8, stores: &[Store]) -> Option<Vec<u8>> {
-    let mut code = Vec::with_capacity(stores.len() * 10);
-    for s in stores {
-        code.extend([0xc7, modrm]);
+/// `mov reg, [table + 4 * i] ; mov [base + offset], reg` for each store,
+/// the code starting at `at`. `load`: the ModRM byte of the rip-relative
+/// load (0x15 `edx`, 0x05 `eax`); `store`: that of the store (0x90: `edx`
+/// into `[rax + d]`, 0x81: `eax` into `[rcx + d]`). The register is one the
+/// code around it does not keep: the getter itself clobbers `rdx`, and
+/// `rax` is no argument at the apply function's entry.
+fn stores_code(at: usize, load: u8, store: u8, stores: &[Store], table: usize) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(stores.len() * 12);
+    for (i, s) in stores.iter().enumerate() {
+        code.extend([0x8b, load]);
+        code.extend(rel(at + code.len() + 4, table + 4 * i)?);
+        code.extend([0x89, store]);
         code.extend(u32::try_from(s.offset).ok()?.to_le_bytes());
-        code.extend(s.value.to_le_bytes());
     }
     Some(code)
 }
 
 /// The getter's stub at `stub`: `sub rsp, 28h ; call getter ; add rsp, 28h ;
 /// the stores into [rax] ; ret` (rax, the settings, returned as it was).
-fn getter_stub(stub: usize, getter: usize, stores: &[Store]) -> Option<Vec<u8>> {
+fn getter_stub(stub: usize, getter: usize, stores: &[Store], table: usize) -> Option<Vec<u8>> {
     let mut code = vec![0x48, 0x83, 0xec, 0x28, 0xe8];
     code.extend(rel(stub + 9, getter)?);
     code.extend([0x48, 0x83, 0xc4, 0x28]);
-    code.extend(stores_code(0x80, stores)?);
+    code.extend(stores_code(stub + code.len(), 0x15, 0x90, stores, table)?);
     code.push(0xc3);
     Some(code)
 }
 
 /// The apply function's stub at `stub`: the stores into [rcx], the
 /// prologue, `jmp` back behind it.
-fn apply_stub(stub: usize, apply: usize, stores: &[Store]) -> Option<Vec<u8>> {
-    let mut code = stores_code(0x81, stores)?;
+fn apply_stub(stub: usize, apply: usize, stores: &[Store], table: usize) -> Option<Vec<u8>> {
+    let mut code = stores_code(stub, 0x05, 0x81, stores, table)?;
     code.extend(PROLOGUE);
     code.push(0xe9);
     let end = stub + code.len() + 4;
@@ -246,11 +317,18 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout, stores: &[Store])
     let Some(stubs) = crate::console_insn::near(thunk) else {
         return Patched::Failed("no room for code near the title's");
     };
-    let Some(getter_code) = getter_stub(stubs, base + layout.getter_at, stores) else {
+    // The getter's stub, the apply's, then the table, each 16-byte aligned
+    // (the stubs' lengths do not depend on where they or the table are).
+    let len = |c: Option<Vec<u8>>| c.map_or(0, |c| c.len()).next_multiple_of(16);
+    let apply_stub_at = stubs + len(getter_stub(0, 0, stores, 0));
+    let table = apply_stub_at + len(apply_stub(0, PROLOGUE.len(), stores, 0));
+    if table + 4 * stores.len() > stubs + crate::console_insn::STUBS_LEN {
+        return Patched::Failed("no room for the levels' table");
+    }
+    let Some(getter_code) = getter_stub(stubs, base + layout.getter_at, stores, table) else {
         return Patched::Failed("out of reach");
     };
-    let apply_stub_at = stubs + getter_code.len().next_multiple_of(16);
-    let Some(apply_code) = apply_stub(apply_stub_at, apply, stores) else {
+    let Some(apply_code) = apply_stub(apply_stub_at, apply, stores, table) else {
         return Patched::Failed("out of reach");
     };
     let (Some(to_getter), Some(to_apply)) = (rel(thunk + 5, stubs), rel(apply + 5, apply_stub_at)) else {
@@ -265,6 +343,9 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout, stores: &[Store])
     // thunk's one instruction and the prologue's whole instructions
     // (compared above).
     unsafe {
+        for (i, s) in stores.iter().enumerate() {
+            ((table + 4 * i) as *mut u32).write(s.value);
+        }
         std::ptr::copy_nonoverlapping(getter_code.as_ptr(), stubs as *mut u8, getter_code.len());
         std::ptr::copy_nonoverlapping(apply_code.as_ptr(), apply_stub_at as *mut u8, apply_code.len());
         if let Err(why) = write_code(apply, &apply_jump) {
@@ -274,17 +355,21 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout, stores: &[Store])
             return Patched::Failed(why);
         }
     }
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((table, stores.iter().map(|s| s.offset).collect()));
     Patched::Done
 }
 
-/// Reads the switch and applies the patch if asked, saying what was done.
+/// Reads the switch, with the levels the overlay's menu saved for the next
+/// start over it (`saved`, [`merge_saved`]), and applies the patch if either
+/// asks for any, saying what was done.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
-    let Some(stores) = asked() else {
+pub unsafe fn apply_asked(base: usize, size: usize, saved: Option<&str>) {
+    let env = std::env::var("VICTORY_TITLE_QUALITY").ok();
+    let Some(stores) = merge_saved(env.as_deref(), saved) else {
         return;
     };
     let what = stores.iter().map(|s| format!("{}={}", name_of(s.offset), s.value)).collect::<Vec<_>>().join(", ");
@@ -348,17 +433,44 @@ mod tests {
     #[test]
     fn the_stubs_store_then_go_on() {
         let stores = [Store { offset: 0x50, value: 1 }, Store { offset: 0x1ac, value: 0 }];
-        let g = getter_stub(0x1000, 0x2000, &stores).unwrap();
-        assert_eq!(g.len(), 13 + 20 + 1);
+        let g = getter_stub(0x1000, 0x2000, &stores, 0x5000).unwrap();
+        assert_eq!(g.len(), 13 + 24 + 1);
         assert_eq!(0x1000 + 9 + i64::from(i32::from_le_bytes(g[5..9].try_into().unwrap())), 0x2000);
-        assert_eq!(&g[13..23], &[0xc7, 0x80, 0x50, 0, 0, 0, 1, 0, 0, 0]);
+        // mov edx, [table] ; mov [rax+50h], edx ; then the table's second entry
+        assert_eq!(&g[13..15], &[0x8b, 0x15]);
+        assert_eq!(0x1000 + 19 + i64::from(i32::from_le_bytes(g[15..19].try_into().unwrap())), 0x5000);
+        assert_eq!(&g[19..25], &[0x89, 0x90, 0x50, 0, 0, 0]);
+        assert_eq!(0x1000 + 31 + i64::from(i32::from_le_bytes(g[27..31].try_into().unwrap())), 0x5004);
         assert_eq!(*g.last().unwrap(), 0xc3);
-        let a = apply_stub(0x3000, 0x4000, &stores).unwrap();
-        assert_eq!(&a[..10], &[0xc7, 0x81, 0x50, 0, 0, 0, 1, 0, 0, 0]);
-        assert_eq!(&a[20..28], &PROLOGUE);
+        let a = apply_stub(0x3000, 0x4000, &stores, 0x5000).unwrap();
+        // mov eax, [table] ; mov [rcx+50h], eax
+        assert_eq!(&a[..2], &[0x8b, 0x05]);
+        assert_eq!(0x3000 + 6 + i64::from(i32::from_le_bytes(a[2..6].try_into().unwrap())), 0x5000);
+        assert_eq!(&a[6..12], &[0x89, 0x81, 0x50, 0, 0, 0]);
+        assert_eq!(&a[24..32], &PROLOGUE);
         let end = 0x3000 + a.len();
-        assert_eq!(end as i64 + i64::from(i32::from_le_bytes(a[29..33].try_into().unwrap())), 0x4008);
-        assert!(getter_stub(0, 1 << 40, &stores).is_none());
+        assert_eq!(end as i64 + i64::from(i32::from_le_bytes(a[33..37].try_into().unwrap())), 0x4008);
+        assert!(getter_stub(0, 1 << 40, &stores, 0).is_none());
+        assert!(getter_stub(0, 0, &stores, 1 << 40).is_none());
+    }
+
+    #[test]
+    fn the_menus_saved_levels_go_over_the_switch() {
+        let m = merge_saved(Some("directionalShadowQuality=1,volumetricsQuality=2"), Some("volumetricsQuality=3,hairQuality=0"));
+        assert_eq!(
+            m.unwrap(),
+            vec![Store { offset: 0x50, value: 1 }, Store { offset: 0x88, value: 3 }, Store { offset: 0x60, value: 0 }]
+        );
+        assert_eq!(merge_saved(None, Some("taa=1")).unwrap(), vec![Store { offset: 0x7c, value: 1 }]);
+        assert_eq!(merge_saved(Some("taa=1"), Some("")).unwrap(), vec![Store { offset: 0x7c, value: 1 }]);
+        // A malformed part is left out, the other kept.
+        assert_eq!(merge_saved(Some("taa=1"), Some("shadows=9")).unwrap(), vec![Store { offset: 0x7c, value: 1 }]);
+        assert!(merge_saved(None, None).is_none());
+        assert_eq!(
+            joined("directionalShadowQuality=1,bogus=2,waterQuality=2", &[("waterQuality", 3), ("hairQuality", 0)]),
+            "directionalShadowQuality=1,waterQuality=3,hairQuality=0"
+        );
+        assert_eq!(joined("", &[("taa", 2)]), "taa=2");
     }
 
     #[cfg(windows)]
@@ -398,6 +510,14 @@ mod tests {
             let other = image.add(0xa00);
             assert_eq!(apply_fn(other), 1);
             assert_eq!(other.add(0x68).cast::<u32>().read(), 3);
+            // The menu changes a held level: the next read and apply hold
+            // the new one. A level not held, or out of range: refused.
+            assert!(hold("directionalShadowQuality", 3));
+            assert!(!hold("hairQuality", 1));
+            assert!(!hold("directionalShadowQuality", 9));
+            get();
+            assert_eq!(settings.add(0x50).cast::<u32>().read(), 3);
+            assert_eq!(apply_fn(other), 3);
             // Bytes no longer the expected ones: left alone.
             assert_eq!(apply(image as usize, 0x10000, &layout, &stores), Patched::Differs);
             VirtualFree(image.cast(), 0, MEM_RELEASE);

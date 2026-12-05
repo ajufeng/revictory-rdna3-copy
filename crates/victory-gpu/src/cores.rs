@@ -377,13 +377,56 @@ fn ask(what: &str, from: u32) {
 /// on (no such import), and all but one of its sets hold several processors,
 /// so its threads move between them on the console too. What it set is what it
 /// is told when it asks.
+///
+/// On a small processor ([`small_cpu`]: fewer than sixteen logical processors)
+/// it is on unless `VICTORY_TITLE_FREE=0`. There the console's sets do not fit:
+/// a 6-core part with SMT has processors 0-11, so the sets that name 12 and 13
+/// (eleven threads at 8-12, the main, render and submission threads at 0-13,
+/// the audio thread at 13) name processors that are not there, and the eight
+/// job workers at "highest" are packed onto 0-7, four of its six cores,
+/// whatever of ours runs there. Nothing is left outside the title's sets for
+/// ours to keep to either, which is what kept it off on the large parts.
 fn title_free() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_TITLE_FREE") {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TITLE_FREE"))
+    *ON.get_or_init(|| title_free_for(std::env::var_os("VICTORY_TITLE_FREE").as_deref(), small_cpu()))
+}
+
+/// [`title_free`] from its variable (set and not `0`: on) and [`small_cpu`].
+fn title_free_for(setting: Option<&std::ffi::OsStr>, small: bool) -> bool {
+    setting.map_or(small, |v| v != "0")
+}
+
+/// Whether this is a small processor for the title (`VICTORY_SMALL_CPU=1` or
+/// `0` says; else fewer than sixteen logical processors). The title was made
+/// for seven cores with two threads each to itself, and on an 8-core part
+/// with SMT the frame already keeps eleven to twelve logical processors busy
+/// (profiles of 2026-11-28), so on 12 there is no room to spare: defaults
+/// that cost processors without a frame waiting on them are trimmed there
+/// ([`title_free`], `crate::shadow`'s spinners). Larger parts keep theirs.
+pub(crate) fn small_cpu() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| {
+        let small = small_cpu_for(
+            std::env::var("VICTORY_SMALL_CPU").ok().as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        );
+        tracing::info!(small, "a small processor for the title: fewer than 16 logical processors (VICTORY_SMALL_CPU)");
+        small
+    })
+}
+
+/// [`small_cpu`] from its variable and the logical processors (`None`: not
+/// known, taken as large).
+fn small_cpu_for(setting: Option<&str>, logical: Option<usize>) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => logical.is_some_and(|n| n < 16),
+    }
 }
 
 /// Whether the list translators run at "above normal" (`VICTORY_LIST_PRIORITY=1`;
@@ -710,6 +753,31 @@ mod tests {
         assert_eq!((ideal[31], ideal[32]), (31, 0));
         assert_eq!(title_ideal(3, 0), None);
         assert_eq!(title_ideal(1, 0b1010), Some(3));
+    }
+
+    /// Fewer than sixteen logical processors is small, unless the switch
+    /// says; there the title's threads run anywhere unless
+    /// `VICTORY_TITLE_FREE=0`, and where it is large only if asked.
+    #[test]
+    fn a_small_processor_frees_the_titles_threads() {
+        use std::ffi::OsStr;
+        assert!(small_cpu_for(None, Some(12)));
+        assert!(small_cpu_for(None, Some(8)));
+        assert!(!small_cpu_for(None, Some(16)));
+        assert!(!small_cpu_for(None, Some(32)));
+        assert!(!small_cpu_for(None, None));
+        assert!(!small_cpu_for(Some("0"), Some(12)));
+        assert!(small_cpu_for(Some(" 1 "), Some(32)));
+        assert!(small_cpu_for(Some("yes"), Some(12)));
+        assert!(title_free_for(None, true));
+        assert!(!title_free_for(None, false));
+        assert!(!title_free_for(Some(OsStr::new("0")), true));
+        assert!(title_free_for(Some(OsStr::new("1")), false));
+        // A 7600X: twelve processors, while the title's sets reach 13.
+        let all = 0xfff;
+        for named in [0xff, 0x1f00, 0x3fff, 0x2000] {
+            assert_eq!(title_set(named, 0, all, true), all);
+        }
     }
 
     #[test]

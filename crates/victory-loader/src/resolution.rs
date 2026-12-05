@@ -84,19 +84,33 @@ pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (256
 const KEPT_STOCK_MODES: [(u32, u32); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
 
 /// Returns the primary desktop monitor's `(width, height)` on Windows (even-rounded).
+///
+/// The size is the display mode's, in pixels. The game's process is not DPI
+/// aware (no manifest says so, and only the launcher's window asks), so the
+/// system metrics it was taken from before are scaled down for it: on a
+/// 2560x1440 monitor at 125 % they read 2048x1152, and `native` asked the
+/// title for that. The metrics remain the fallback.
 #[cfg(windows)]
 pub fn primary_monitor_size() -> Option<(u32, u32)> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    // SAFETY: a zeroed record of the size the call is told; no device name:
+    // the display the calling thread is on (the primary one).
+    let mode = unsafe {
+        let mut mode: DEVMODEW = std::mem::zeroed();
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        (EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) != 0)
+            .then_some((i64::from(mode.dmPelsWidth), i64::from(mode.dmPelsHeight)))
+    };
     // SAFETY: plain system metric queries.
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if w >= 640 && h >= 360 {
-        let w = (w as u32) & !1;
-        let h = (h as u32) & !1;
-        if (640..=7680).contains(&w) && (360..=4320).contains(&h) {
-            return Some((w, h));
-        }
-    }
-    None
+    let metrics = unsafe { (i64::from(GetSystemMetrics(SM_CXSCREEN)), i64::from(GetSystemMetrics(SM_CYSCREEN))) };
+    mode.and_then(|(w, h)| even_size(w, h)).or_else(|| even_size(metrics.0, metrics.1))
+}
+
+/// `(w, h)` rounded down to even, if inside `640x360..=7680x4320`.
+fn even_size(w: i64, h: i64) -> Option<(u32, u32)> {
+    let (w, h) = (u32::try_from(w).ok()? & !1, u32::try_from(h).ok()? & !1);
+    ((640..=7680).contains(&w) && (360..=4320).contains(&h)).then_some((w, h))
 }
 
 #[cfg(not(windows))]
@@ -1157,6 +1171,32 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_monitor_size_is_even_and_in_range() {
+        assert_eq!(even_size(2560, 1440), Some((2560, 1440)));
+        assert_eq!(even_size(1366, 767), Some((1366, 766)));
+        assert_eq!(even_size(0, 0), None);
+        assert_eq!(even_size(-1, 1080), None);
+        assert_eq!(even_size(15360, 8640), None);
+        #[cfg(windows)]
+        if let Some((w, h)) = primary_monitor_size() {
+            assert!(w.is_multiple_of(2) && h.is_multiple_of(2));
+        }
+    }
+
+    /// At 2560x1440 the interface is laid out at 4K by its root size (the
+    /// tester's case): 3840x2160, and the fwui scale is not used.
+    #[test]
+    fn at_1440p_the_root_is_4k() {
+        let rs = ui_root_scale_for(Some(1440)).unwrap();
+        assert_eq!(((2560.0 * rs).round() as u32 & !1, (1440.0 * rs).round() as u32 & !1), (3840, 2160));
+        assert_eq!(ui_root_scale_for(Some(2160)), None);
+        let code = ui_root_code(3840, 2160);
+        assert_eq!(code.len(), UI_ROOT_SITE.bytes.len());
+        assert_eq!(&code[6..10], &3840u32.to_le_bytes());
+        assert_eq!(&code[16..20], &2160u32.to_le_bytes());
+    }
 
     /// The two stores land on the title's root size, the block keeps its
     /// length, and the bytes replaced are the title's two stores to it.

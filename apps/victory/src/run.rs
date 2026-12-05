@@ -519,14 +519,15 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
     }
-    // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY;
-    // off without it): enum members of its settings put in place when they are
-    // read or applied.
+    // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY,
+    // with the levels the overlay's menu saved over it; off without either):
+    // enum members of its settings put in place when they are read or applied.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        let saved = victory_hle::saved_title_quality();
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        unsafe { victory_loader::title_quality::apply_asked(image.base(), size, saved.as_deref()) };
     }
     // The overlay's menu may change those levels the title's own way
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update

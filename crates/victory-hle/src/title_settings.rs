@@ -235,6 +235,25 @@ fn title_thread_point() {
     take(base, manager as usize as *mut u8, &changes, Path::Fallback);
 }
 
+/// Key of `overlay.txt` the menu's levels are kept under for the next start.
+const SAVED_KEY: &str = "title_quality";
+
+/// The levels the menu applied, kept for the next start ([`SAVED_KEY`];
+/// `victory_loader::title_quality::merge_saved` puts them over
+/// `VICTORY_TITLE_QUALITY`).
+pub fn saved() -> Option<String> {
+    victory_gpu::overlay::saved_setting(SAVED_KEY).filter(|s| !s.trim().is_empty())
+}
+
+/// Adds `changes` to the levels kept for the next start ([`saved`]).
+fn keep(changes: &[(&'static str, u32)]) {
+    let text = victory_loader::title_quality::joined(&saved().unwrap_or_default(), changes);
+    // (Not from the tests: the file is the user's.)
+    #[cfg(not(test))]
+    victory_gpu::overlay::save_setting(SAVED_KEY, &text);
+    tracing::info!(levels = %text, "title settings: the menu's levels kept for the next start (overlay.txt, title_quality)");
+}
+
 /// Makes the request (and, on the fallback, the apply) and says what came
 /// of it.
 fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Path) {
@@ -242,6 +261,15 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
     // (A panic must not unwind into the title's code.)
     let done = std::panic::catch_unwind(|| {
         let (what, changed) = request(base, manager, changes)?;
+        // Levels the loader holds (`VICTORY_TITLE_QUALITY`, the launcher's PC
+        // quality) follow the menu from here on: before the apply, which
+        // would otherwise put the held ones back, and after the request,
+        // which would otherwise see no change to make. The choice is kept
+        // for the next start too (the title never writes these levels).
+        for &(name, value) in changes {
+            victory_loader::title_quality::hold(name, value);
+        }
+        keep(changes);
         if path == Path::Fallback {
             apply_requested(base, manager, !changed)?;
         }

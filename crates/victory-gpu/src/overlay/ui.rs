@@ -1522,7 +1522,7 @@ fn knob_description(name: &str) -> &'static str {
         "treeQuality" => "Near-field foliage density, branches, and leaf geometry detail.",
         "imposterQuality" => "Distant tree and foliage billboard quality.",
         "waterQuality" => "Ocean and water surface shading detail.",
-        _ => "Adjusts this in-game graphics tier. Stage changes, then click Apply in the footer to rebuild live.",
+        _ => "Adjusts this in-game graphics tier. Stage changes, then click Apply in the footer to rebuild live. Applied levels are kept for the next start.",
     }
 }
 

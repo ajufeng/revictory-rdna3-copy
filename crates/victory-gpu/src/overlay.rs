@@ -69,6 +69,12 @@ pub fn saved_setting(key: &str) -> Option<String> {
     saved(key)
 }
 
+/// [`save`], for the HLE side (the title's quality levels the menu applied,
+/// kept for the next start).
+pub fn save_setting(key: &str, value: &str) {
+    save(key, value);
+}
+
 /// Saves `key=value`, keeping the other keys.
 pub(crate) fn save(key: &str, value: &str) {
     let Some(path) = settings_file() else { return };
