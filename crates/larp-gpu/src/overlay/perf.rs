@@ -263,6 +263,12 @@ mod sampler {
         };
         let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
+        // ReVictory: the row of each pool only with LARP_PERF_MEMORY_DETAIL=1;
+        // by default the panel keeps the VRAM line and the stacked bar.
+        static DETAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*DETAIL.get_or_init(|| std::env::var_os("LARP_PERF_MEMORY_DETAIL").is_some_and(|v| v == "1")) {
+            return;
+        }
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
             parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
